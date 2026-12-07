@@ -7,6 +7,7 @@ using System.Collections.Generic;
 using System.ComponentModel;
 using System.Data;
 using System.Drawing;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Net.Http;
@@ -32,6 +33,88 @@ namespace ActualizadorDoctosUnigis
         string usuario;
         string estab_unigis;
         string nivel;
+
+        // Carga de la ruta en segundo plano (ver cargar). Cada carga lleva un numero: si se abandona por tiempo
+        // o se cierra la pantalla, lo que regrese despues ya no se muestra
+        const string TituloMensajes = "Confirmar Ordenes";
+        static readonly TimeSpan LimiteConsulta = TimeSpan.FromMinutes(15);
+        int numeroCarga = 0;
+        EstadoCarga cargaEnCurso;
+
+        // Lo que esta consultando la carga en curso. Lo escribe el hilo de la carga y lo revisa el reloj de la pantalla
+        // para el limite de tiempo, que aplica a las consultas a la central y a la sucursal (UNIGIS conserva sus 100 s)
+        class EstadoCarga
+        {
+            public readonly int Numero;
+            public readonly int IdRuta;
+            public readonly int IdJornada;
+            readonly object candado = new object();
+            bool conLimite;
+            string siSeVence = "";
+            DateTime inicioConsulta = DateTime.UtcNow;
+
+            public EstadoCarga(int numero, int idRuta, int idJornada)
+            {
+                Numero = numero;
+                IdRuta = idRuta;
+                IdJornada = idJornada;
+            }
+
+            public void ConsultandoCentral()
+            {
+                Consultando(true, "el servidor central no respondió en " + LimiteConsulta.TotalMinutes + " minutos");
+            }
+
+            public void ConsultandoSucursal(string documento)
+            {
+                Consultando(true, "la sucursal no respondió en " + LimiteConsulta.TotalMinutes + " minutos (documento " + documento + ")");
+            }
+
+            public void ConsultandoUnigis()
+            {
+                Consultando(false, "");
+            }
+
+            void Consultando(bool limite, string detalle)
+            {
+                lock (candado)
+                {
+                    conLimite = limite;
+                    siSeVence = detalle;
+                    inicioConsulta = DateTime.UtcNow;
+                }
+            }
+
+            // Detalle para el mensaje si la consulta en curso ya paso del limite; null si no
+            public string Vencida()
+            {
+                lock (candado)
+                {
+                    return conLimite && DateTime.UtcNow - inicioConsulta > LimiteConsulta ? siSeVence : null;
+                }
+            }
+        }
+
+        // Lo que regresa la carga, listo para mostrarse
+        class RutaCargada
+        {
+            public ObtenerRutaCompleta_Response.ObtenerRutaCompletaResponse Ruta;
+            public DataTable Direcciones;
+            public DataTable Productos;
+            public DataTable Motivos;
+        }
+
+        // Falla de la carga que ya trae el mensaje para el usuario; con ella la ruta no se carga
+        class FallaCarga : Exception
+        {
+            public readonly MessageBoxIcon Icono;
+
+            public FallaCarga(string mensaje, MessageBoxIcon icono) : base(mensaje)
+            {
+                Icono = icono;
+            }
+        }
+
         public Form2()
         {
             InitializeComponent();
@@ -71,17 +154,30 @@ namespace ActualizadorDoctosUnigis
         {
             cargar();
         }
+        // Consulta y muestra la ruta en el mismo hilo (solo lo usa recalcularPYC; la carga normal es cargar)
         public void refrescar(ObtenerRutaCompleta_Response.ObtenerRutaCompletaResponse orcr2)
         {
-            dgv_Direcciones.DataSource = Direcciones(orcr2);
+            RutaCargada cargada = new RutaCargada();
+            cargada.Ruta = orcr2;
+            cargada.Direcciones = Direcciones(orcr2);
+            cargada.Productos = Productos(orcr2, new EstadoCarga(0, orcr2.d.IdRuta, orcr2.d.IdJornada));
+            cargada.Motivos = Q.Motivos("10");
+            MostrarRuta(cargada);
+        }
+
+        // Muestra la ruta ya consultada; no consulta nada
+        void MostrarRuta(RutaCargada cargada)
+        {
+            ObtenerRutaCompleta_Response.ObtenerRutaCompletaResponse orcr2 = cargada.Ruta;
+            dgv_Direcciones.DataSource = cargada.Direcciones;
             dgv_Direcciones.Columns["Direccion"].Width = 200;
             dgv_Direcciones.Columns["Cliente"].Width = 250;
-            dataGridView1.DataSource = Productos(orcr2); 
-            
+            dataGridView1.DataSource = cargada.Productos;
+
             dataGridView1.Columns["Producto"].Width = 200;
-            txt_fecha.Text = orcr.d.FechaHoraSalida.Value.ToString("dd-MM-yyyy");
-            txt_peso.Text = orcr.d.Peso.ToString();
-            txt_estado.Text = orcr.d.Estado;
+            txt_fecha.Text = orcr2.d.FechaHoraSalida.Value.ToString("dd-MM-yyyy");
+            txt_peso.Text = orcr2.d.Peso.ToString();
+            txt_estado.Text = orcr2.d.Estado;
           
             //txt_estado.Text = orcr.d.CantidadOrdenes.ToString();
             if (dataGridView1.Rows.Count > 0)
@@ -102,8 +198,8 @@ namespace ActualizadorDoctosUnigis
             dataGridView1.Columns["Jornada"].Visible = false;
             dataGridView1.Columns["Ruta"].Visible = false;
             dataGridView1.Columns["Nombre"].Visible = false;
-            obtenerViaje(orcr2.d.IdViaje);
-            ValidarMotivo(dataGridView1);
+            // Ya no se llama obtenerViaje: consultaba en Unigis un viaje fijo (48) y no usaba la respuesta
+            ValidarMotivo(dataGridView1, cargada.Motivos);
             dataGridView1.Columns["Motivo"].Width = 200;
             dataGridView1.Sort(dataGridView1.Columns["Orden"], ListSortDirection.Ascending);
 
@@ -163,7 +259,8 @@ namespace ActualizadorDoctosUnigis
             return dt;
         }
 
-        public DataTable Productos(ObtenerRutaCompleta_Response.ObtenerRutaCompletaResponse orc)
+        // Corre en el hilo de la carga: no toca la pantalla, solo le avisa el avance. Si algo falla lanza FallaCarga
+        DataTable Productos(ObtenerRutaCompleta_Response.ObtenerRutaCompletaResponse orc, EstadoCarga estado)
         {
 
             DataTable dt = new DataTable();
@@ -238,33 +335,80 @@ namespace ActualizadorDoctosUnigis
             
 
             string tipo_documento = "";
-          
-                
 
-            // Se crea una fila por cada registro que necesitemos agregar    
+            // Para no repetir consultas en la misma ruta: establecimiento de cada deposito y decimales de cada producto
+            Dictionary<string, string> estabPorDeposito = new Dictionary<string, string>();
+            Dictionary<string, int> decimalesPorProducto = new Dictionary<string, int>();
+
+            // Se crea una fila por cada registro que necesitemos agregar
             for (int x = 0; x < orc.d.Ordenes.Count; x++)
-            { 
-                string sqlD = "select cp.nombre,  f.total - f.abonos as Pendiente " +
-                    " from facremtick f with (nolock) " +
-                    " left join condiciones_pago cp with (nolock) on f.cond_pago = cp.condicion_pago " +
-                    " left join movimientos_internos mi with (nolock) on mi.folio_referencia = f.folio and mi.transaccion_referencia = f.transaccion " +
-                    " where(f.folio = '"+ lib.folio(orc.d.Ordenes[x].RefDocumento.ToString(), 0) + "' and f.transaccion = '"+ lib.folio(orc.d.Ordenes[x].RefDocumento.ToString(), 1) + "') or(mi.transaccion = '"+ lib.folio(orc.d.Ordenes[x].RefDocumento.ToString(), 1) + "' and mi.folio = '"+ lib.folio(orc.d.Ordenes[x].RefDocumento.ToString(), 0) + "')";
+            {
+                MostrarAvance(estado, "documentos " + (x + 1) + " de " + orc.d.Ordenes.Count);
+                string documento = orc.d.Ordenes[x].RefDocumento.ToString().Split('|')[0];
+                string folioDoc = lib.folio(orc.d.Ordenes[x].RefDocumento.ToString(), 0);
+                string tranDoc = lib.folio(orc.d.Ordenes[x].RefDocumento.ToString(), 1);
 
+                // Tipo de pago y saldo de la factura o remision; un EdMaC (713) se busca por su movimiento interno.
+                // Van como dos busquedas directas: con un OR entre facremtick y movimientos_internos SQL recorria
+                // toda facremtick (de 0.1 a 1.6 s por documento en las sucursales grandes).
+                // Solo se consulta cuando se usa: con TE (35) o un tipo desconocido el renglon lleva tipo "" e importe 0
                 DataTable de = new DataTable();
-                if (lib.folio(orc.d.Ordenes[x].RefDocumento.ToString(),1) != "35")
+                if (tranDoc != "35" && tranDoc != "")
+                {
+                    string folioSql = folioDoc.Replace("'", "''");
+                    string sqlD = "select cp.nombre, f.total - f.abonos as Pendiente " +
+                        " from facremtick f with (nolock) " +
+                        " left join condiciones_pago cp with (nolock) on f.cond_pago = cp.condicion_pago " +
+                        " where f.folio = '" + folioSql + "' and f.transaccion = '" + tranDoc + "' " +
+                        " union all " +
+                        " select cp.nombre, f.total - f.abonos as Pendiente " +
+                        " from movimientos_internos mi with (nolock) " +
+                        " inner join facremtick f with (nolock) on f.folio = mi.folio_referencia and f.transaccion = mi.transaccion_referencia " +
+                        " left join condiciones_pago cp with (nolock) on f.cond_pago = cp.condicion_pago " +
+                        " where mi.folio = '" + folioSql + "' and mi.transaccion = '" + tranDoc + "'";
+
+                    string deposito = orc.d.Ordenes[x].DepositoSalida.RefDepositoExterno ?? "";
+                    string estab;
+                    if (!estabPorDeposito.TryGetValue(deposito, out estab))
                     {
-                      de = Q.Consultar(sqlD, obtener_estab(orc.d.Ordenes[x].DepositoSalida.RefDepositoExterno));
+                        estado.ConsultandoCentral();
+                        estab = DelServidorCentral(() => obtener_estab(deposito));
+                        if (estab == null)
+                            throw new FallaCarga("El depósito " + deposito.Trim() + " no tiene configurada una sucursal. Avise a Sistemas.", MessageBoxIcon.Warning);
+                        estabPorDeposito[deposito] = estab;
+                    }
+
+                    estado.ConsultandoSucursal(documento);
+                    try
+                    {
+                        de = Q.Consultar(sqlD, estab);
+                    }
+                    catch (Exception ex)
+                    {
+                        throw new FallaCarga("No se pudo consultar la información de los documentos en la sucursal. Revise la conexión a la red e intente de nuevo." +
+                            Detalle("documento " + documento + " – " + Libreria.MensajeError(ex)), MessageBoxIcon.Error);
+                    }
+                    if (de.Rows.Count == 0)
+                        throw new FallaCarga("No se encontró el documento " + documento + " en la sucursal.", MessageBoxIcon.Warning);
                 }
 
 
-               
-                int contadoritems = 0;
-                if (orc.d.Ordenes[x].Items==null) { contadoritems = 0; }
-                contadoritems = orc.d.Ordenes[x].Items.Count;
+
+                // Un documento que llega de Unigis sin renglones se salta (antes tronaba aunque el codigo ya lo intentaba)
+                int contadoritems = orc.d.Ordenes[x].Items == null ? 0 : orc.d.Ordenes[x].Items.Count;
                 for (int y = 0; y < contadoritems; y++)
                 {
-                    string w = lib.Decimales(orc.d.Ordenes[x].Items[y].Cantidad.ToString(), orc.d.Ordenes[x].Items[y].RefDocumento.ToString().TrimEnd());
-                    string z = lib.Decimales(orc.d.Ordenes[x].Items[y].Cantidad.ToString(), orc.d.Ordenes[x].Items[y].RefDocumento.ToString().TrimEnd());
+                    string producto = orc.d.Ordenes[x].Items[y].RefDocumento.ToString().TrimEnd();
+                    int nDecimales;
+                    if (!decimalesPorProducto.TryGetValue(producto, out nDecimales))
+                    {
+                        estado.ConsultandoCentral();
+                        int? encontrado = DelServidorCentral(() => lib.NumeroDecimales(producto));
+                        if (encontrado == null)
+                            throw new FallaCarga("El producto " + producto + " (documento " + documento + ") no existe en el catálogo de productos.", MessageBoxIcon.Warning);
+                        nDecimales = encontrado.Value;
+                        decimalesPorProducto[producto] = nDecimales;
+                    }
 
                     row = dt.NewRow();
                     row["Documento"] = (orc.d.Ordenes[x].RefDocumento.ToString());
@@ -273,21 +417,20 @@ namespace ActualizadorDoctosUnigis
 
                     if (orc.d.Ordenes[x].Items[y].Cantidad.ToString() != "0")
                     {
-                        row["Cantidad"] = lib.Decimales(orc.d.Ordenes[x].Items[y].Cantidad.ToString(), orc.d.Ordenes[x].Items[y].RefDocumento.ToString().TrimEnd());
+                        row["Cantidad"] = lib.Decimales(orc.d.Ordenes[x].Items[y].Cantidad.ToString(), nDecimales);
                     }
                     else
                     {
-                        //string x= lib.Decimales(orc.d.Ordenes[x].Items[y].Bulto.ToString(), orc.d.Ordenes[x].Items[y].RefDocumento.ToString().TrimEnd());
-                        row["Cantidad"] = lib.Decimales(orc.d.Ordenes[x].Items[y].Bulto.ToString(), orc.d.Ordenes[x].Items[y].RefDocumento.ToString().TrimEnd());
+                        row["Cantidad"] = lib.Decimales(orc.d.Ordenes[x].Items[y].Bulto.ToString(), nDecimales);
                     }
 
                     row["Peso"] = Convert.ToDouble( orc.d.Ordenes[x].Items[y].Peso.ToString());
                 
                     row["Cliente"] = (orc.d.Ordenes[x].Cliente.RefCliente.ToString().TrimEnd() + "-" + orc.d.Ordenes[x].Descripcion.ToString());
                     row["Domicilio"] = (orc.d.Ordenes[x].Direccion.ToString());
-                    row["Fecha"] = orcr.d.FechaHoraSalida.Value.ToString("dd-MM-yyyy");
-                    row["Jornada"] = orcr.d.IdJornada.ToString();
-                    row["Ruta"] = orcr.d.IdRuta.ToString();
+                    row["Fecha"] = orc.d.FechaHoraSalida.Value.ToString("dd-MM-yyyy");
+                    row["Jornada"] = orc.d.IdJornada.ToString();
+                    row["Ruta"] = orc.d.IdRuta.ToString();
                     row["Nombre"] = usuario;
                     row["Orden"] = (orc.d.Ordenes[x].Orden);
 
@@ -592,15 +735,7 @@ namespace ActualizadorDoctosUnigis
             }
             if (e.KeyCode == Keys.Enter){
 
-                if (txt_Jornada.Text.Trim() == "" || txt_Ruta.Text.Trim() == "")
-                {
-                    MessageBox.Show("Favor de Llenar la informacion en los campos IdJornada y IdRuta", "Verificar Informacion", MessageBoxButtons.OK, MessageBoxIcon.Information);
-
-                }
-                else
-                {
-                    cargar();
-                }
+                cargar();   // cargar valida IdRuta e IdJornada
             }
         }
 
@@ -651,7 +786,8 @@ namespace ActualizadorDoctosUnigis
          
         }
 
-        public void ValidarMotivo(DataGridView dgv)
+        // motivos: razones de no surtido (Q.Motivos), ya consultadas por la carga
+        public void ValidarMotivo(DataGridView dgv, DataTable motivos)
         {
             bool Flag = true;
             foreach(DataGridViewColumn column in dataGridView1.Columns)
@@ -669,8 +805,7 @@ namespace ActualizadorDoctosUnigis
                // dcom.HeaderText = "Motivo";
                 dcom.Name = "Motivo";
                 dcom.Items.Add("");
-                DataTable dt = Q.Motivos("10");
-                foreach (DataRow row in dt.Rows)
+                foreach (DataRow row in motivos.Rows)
                 {
                     dcom.Items.Add(row[0]);
                 }
@@ -728,7 +863,21 @@ namespace ActualizadorDoctosUnigis
 
         private void txt_Ruta_TextChanged(object sender, EventArgs e)
         {
+            QuitarEspaciosOrillas(txt_Ruta);
+        }
 
+        // Lo que se pega en IdRuta o IdJornada se queda tal cual, solo sin espacios al inicio ni al final
+        // (al teclear no entran espacios: solo se aceptan digitos). cargar valida que sea un numero
+        static void QuitarEspaciosOrillas(TextBox caja)
+        {
+            string texto = caja.Text;
+            string limpio = texto.Trim();
+            if (limpio == texto)
+                return;
+
+            int cursor = caja.SelectionStart - (texto.Length - texto.TrimStart().Length);
+            caja.Text = limpio;
+            caja.SelectionStart = Math.Max(0, Math.Min(cursor, limpio.Length));
         }
 
 
@@ -906,98 +1055,265 @@ namespace ActualizadorDoctosUnigis
             dgv_Direcciones.RefreshEdit();
         }
 
+        // Carga la ruta en segundo plano: la pantalla no se congela y muestra el avance. Mientras carga quedan
+        // bloqueados la captura, Editar, Guardar e imprimir. Si algo falla, la ruta no se carga y se avisa por que
         public void cargar()
         {
-            if (txt_Jornada.Text.Trim() == "" || txt_Ruta.Text.Trim() == "")
-            {
-                MessageBox.Show("Favor de Llenar la informacion en los campos IdJornada y IdRuta", "Verificar Informacion", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            string ruta = txt_Ruta.Text.Trim();
+            string jornada = txt_Jornada.Text.Trim();
+            int idRuta;
+            int idJornada;
 
+            if (ruta == "")
+            {
+                AvisoCaptura("Debes ingresar un IdRuta.", txt_Ruta);
+                return;
             }
+            if (!int.TryParse(ruta, NumberStyles.None, CultureInfo.InvariantCulture, out idRuta))
+            {
+                AvisoCaptura("El IdRuta no es válido.", txt_Ruta);
+                return;
+            }
+            if (jornada == "")
+            {
+                AvisoCaptura("Debes ingresar un IdJornada.", txt_Jornada);
+                return;
+            }
+            if (!int.TryParse(jornada, NumberStyles.None, CultureInfo.InvariantCulture, out idJornada))
+            {
+                AvisoCaptura("El IdJornada no es válido.", txt_Jornada);
+                return;
+            }
+
+            EstadoCarga estado = new EstadoCarga(++numeroCarga, idRuta, idJornada);
+            IniciarCarga(estado);
+            Libreria.EnSegundoPlano(this, () => ConsultarRuta(estado), (cargada, error) => TerminarCarga(estado, cargada, error));
+        }
+
+        void AvisoCaptura(string mensaje, TextBox campo)
+        {
+            MessageBox.Show(mensaje, TituloMensajes, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            campo.Focus();
+        }
+
+        // Todo lo que consulta la carga. Corre en otro hilo: no toca la pantalla, solo le avisa el avance
+        RutaCargada ConsultarRuta(EstadoCarga estado)
+        {
+            string ruta = estado.IdRuta.ToString(CultureInfo.InvariantCulture);
+            string jornada = estado.IdJornada.ToString(CultureInfo.InvariantCulture);
+
+            // La ruta debe estar registrada en la central y el usuario debe tener asignado su deposito
+            MostrarAvance(estado, "revisando la ruta");
+            estado.ConsultandoCentral();
+            string deposito = DelServidorCentral(() =>
+            {
+                DataTable auth = Q.Consultar("select distinct Operacion from EYP_Unis_ruta where IdRuta='" + ruta + "' and IdJornada='" + jornada + "'");
+                return auth.Rows.Count == 0 ? null : auth.Rows[0].ItemArray[0].ToString();
+            });
+            if (deposito == null)
+                throw new FallaCarga("No existe la ruta " + ruta + " en la jornada " + jornada + ". Revise que IdRuta e IdJornada estén bien escritos.", MessageBoxIcon.Warning);
+            if (!DelServidorCentral(() => EstabUser(nusuario, deposito)))
+                throw new FallaCarga("No tiene permisos para realizar movimientos en el depósito " + deposito.Trim() + ".", MessageBoxIcon.Warning);
+
+            MostrarAvance(estado, "consultando UNIGIS");
+            estado.ConsultandoUnigis();
+            ObtenerRutaCompleta_Response.ObtenerRutaCompletaResponse respuesta;
+            try
+            {
+                respuesta = ObtenerRutaCompleta(estado.IdJornada, estado.IdRuta);
+            }
+            catch (Exception ex)
+            {
+                throw new FallaCarga("No se pudo consultar la ruta en UNIGIS. Revise la conexión a internet e intente de nuevo." + Detalle(Libreria.MensajeError(ex)), MessageBoxIcon.Error);
+            }
+            if (respuesta == null || respuesta.d == null)
+                throw new FallaCarga("La ruta " + ruta + " en la jornada " + jornada + " no existe en UNIGIS.", MessageBoxIcon.Warning);
+
+            RutaCargada cargada = new RutaCargada();
+            cargada.Ruta = respuesta;
+            cargada.Direcciones = Direcciones(respuesta);
+            cargada.Productos = Productos(respuesta, estado);
+            estado.ConsultandoCentral();
+            cargada.Motivos = DelServidorCentral(() => Q.Motivos("10"));
+            return cargada;
+        }
+
+        // ObtenerRutaCompleta de Unigis, igual que antes (un HttpClient nuevo, que espera hasta 100 s).
+        // Si la ruta no existe Unigis responde 200 con "d" en null; cualquier otra respuesta es una falla de Unigis
+        ObtenerRutaCompleta_Response.ObtenerRutaCompletaResponse ObtenerRutaCompleta(int idJornada, int idRuta)
+        {
+            ObtenerRutaCompleta_clase orc = new ObtenerRutaCompleta_clase();
+            orc.ApiKey = 1234;
+            orc.IdJornada = idJornada;
+            orc.IdRuta = idRuta;
+            string jsonString = JsonConvert.SerializeObject(orc);
+
+            using (var client = new HttpClient())
+            {
+                System.Net.ServicePointManager.SecurityProtocol = System.Net.SecurityProtocolType.Ssl3;
+                System.Net.ServicePointManager.SecurityProtocol = System.Net.SecurityProtocolType.Tls12;
+
+                var endpoint = new Uri("https://grupo-eyp.unigis.com/mapi/soap/logistic/service.asmx/ObtenerRutaCompleta");
+                var paylod = new StringContent(jsonString, Encoding.UTF8, "application/json");
+                HttpResponseMessage respuesta = client.PostAsync(endpoint, paylod).Result;
+                string result = respuesta.Content.ReadAsStringAsync().Result;
+                if (!respuesta.IsSuccessStatusCode)
+                    throw new HttpRequestException("UNIGIS respondió " + (int)respuesta.StatusCode + " " + respuesta.ReasonPhrase);
+                return JsonConvert.DeserializeObject<ObtenerRutaCompleta_Response.ObtenerRutaCompletaResponse>(result);
+            }
+        }
+
+        // Consulta a la central dentro de la carga: si falla, el mensaje es el de la central
+        static T DelServidorCentral<T>(Func<T> consulta)
+        {
+            try
+            {
+                return consulta();
+            }
+            catch (Exception ex)
+            {
+                throw new FallaCarga("No se pudo conectar con el servidor central. Revise la conexión a la red e intente de nuevo." + Detalle(Libreria.MensajeError(ex)), MessageBoxIcon.Error);
+            }
+        }
+
+        static string Detalle(string detalle)
+        {
+            return Environment.NewLine + Environment.NewLine + "Detalle: " + detalle;
+        }
+
+        // Lo llama el hilo de la carga; el texto se pone en la pantalla solo si esa carga sigue en curso
+        void MostrarAvance(EstadoCarga estado, string avance)
+        {
+            try
+            {
+                BeginInvoke(new Action(() =>
+                {
+                    if (estado.Numero == numeroCarga && cargaEnCurso != null)
+                        lbl_Cargando.Text = "Cargando ruta " + estado.IdRuta + "… " + avance;
+                }));
+            }
+            catch (InvalidOperationException) { }   // la pantalla se cerro mientras se consultaba
+        }
+
+        void IniciarCarga(EstadoCarga estado)
+        {
+            cargaEnCurso = estado;
+            LimpiarResultados();
+            HabilitarCaptura(false);
+            btn_Editar.Enabled = false;
+            btn_guardar.Enabled = false;
+            btn_imp.Enabled = false;
+            lbl_Cargando.Text = "Cargando ruta " + estado.IdRuta + "…";
+            lbl_Cargando.Visible = true;
+            pb_Cargando.Visible = true;
+            UseWaitCursor = true;
+            tmr_Carga.Start();
+        }
+
+        void TerminarCarga(EstadoCarga estado, RutaCargada cargada, Exception error)
+        {
+            if (IsDisposed || estado.Numero != numeroCarga || cargaEnCurso == null)
+                return;   // se abandono por tiempo: ya se aviso al usuario
+            DetenerCarga();
+
+            if (error != null)
+            {
+                MostrarFalla(estado, error);
+                return;
+            }
+
+            try
+            {
+                orcr = cargada.Ruta;
+                MostrarRuta(cargada);
+                // Copia con las cantidades programadas, sacada de la tabla que se acaba de armar
+                // (antes se volvia a llamar Productos y se repetian todas sus consultas)
+                DAux = (dataGridView1.DataSource as DataTable).Copy();
+                estab_unigis = orcr.d.DepositoSalida.RefDepositoExterno.ToString();
+            }
+            catch (Exception ex)
+            {
+                LimpiarResultados();
+                MostrarFalla(estado, ex);
+                return;
+            }
+
+            btn_Editar.Enabled = true;
+            btn_guardar.Enabled = false;
+            btn_imp.Enabled = true;
+            if (orcr.d.Estado != "Confirmada")
+                MessageBox.Show("Solo se pueden modificar rutas con estatus «Confirmada».", TituloMensajes, MessageBoxButtons.OK, MessageBoxIcon.Information);
+        }
+
+        void MostrarFalla(EstadoCarga estado, Exception error)
+        {
+            FallaCarga falla = error as FallaCarga;
+            if (falla != null)
+                MessageBox.Show(falla.Message, TituloMensajes, MessageBoxButtons.OK, falla.Icono);
             else
+                MessageBox.Show("No se pudo cargar la ruta " + estado.IdRuta + " de la jornada " + estado.IdJornada + ". Intente de nuevo." + Detalle(Libreria.MensajeError(error)),
+                    TituloMensajes, MessageBoxButtons.OK, MessageBoxIcon.Error);
+            txt_Ruta.Focus();   // listo para corregir o volver a intentar con Enter
+        }
+
+        // Limite de tiempo de las consultas a la central y a la sucursal: la consulta sigue en el servidor (es de
+        // solo lectura), pero la carga se da por fallida y lo que regrese despues ya no se muestra
+        private void tmr_Carga_Tick(object sender, EventArgs e)
+        {
+            EstadoCarga estado = cargaEnCurso;
+            if (estado == null)
             {
-                xmlwriterOrden xml = new xmlwriterOrden();
-                ObtenerRutaCompleta_clase orc = new ObtenerRutaCompleta_clase();
-                orc.ApiKey = 1234;
-                orc.IdJornada = Convert.ToInt32(txt_Jornada.Text);
-                orc.IdRuta = Convert.ToInt32(txt_Ruta.Text);
-
-                
-                DataTable auth = Q.Consultar("select distinct Operacion from EYP_Unis_ruta where IdRuta='"+txt_Ruta.Text+"' and IdJornada='"+txt_Jornada.Text+"'");
-
-                if (!EstabUser(nusuario, auth.Rows[0].ItemArray[0].ToString()))
-                {
-                    MessageBox.Show("El usuario no tiene Permiso para realizar movimientos en el Deposito :" + auth.Rows[0].ItemArray[0].ToString(),"ALERTA",MessageBoxButtons.OK);
-                    limpiar();
-                    return;
-                }
-
-
-
-                string jsonString = JsonConvert.SerializeObject(orc);
-
-                //MessageBox.Show(xml.stringtoxml(aux));
-                //  string msj = xml.stringtoxml(aux).ToString();
-                using (var client = new HttpClient())
-                {
-                    System.Net.ServicePointManager.SecurityProtocol = System.Net.SecurityProtocolType.Ssl3;
-                    System.Net.ServicePointManager.SecurityProtocol = System.Net.SecurityProtocolType.Tls12;
-
-                    var endpoint = new Uri("https://grupo-eyp.unigis.com/mapi/soap/logistic/service.asmx/ObtenerRutaCompleta");
-                    //var result = client.GetAsync(endpoint).Result;
-                    //var xmlR = result.Content.ReadAsStringAsync().Result;
-
-                    var paylod = new StringContent(jsonString, Encoding.UTF8, "application/json");
-                    var result = client.PostAsync(endpoint, paylod).Result.Content.ReadAsStringAsync().Result;
-                    // MessageBox.Show(result);
-                    var x = JsonConvert.DeserializeObject(result);
-                    orcr = JsonConvert.DeserializeObject<ObtenerRutaCompleta_Response.ObtenerRutaCompletaResponse>(result);
-
-
-
-
-                }
-                if (orcr.d != null)
-                {
-                    //if (!lib.validaEstab(nusuario, orcr.d.DepositoSalida.RefDepositoExterno.ToString()))
-                    //{
-                    //    MessageBox.Show("Solo se pueben confirmar Ordendes de establecimientos asignados al Usuario","Establecimiento", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                    //    return;
-                    //}
-                    btn_Editar.Enabled = true;
-                    refrescar(orcr);
-                    DAux = Productos(orcr);
-                    estab_unigis = orcr.d.DepositoSalida.RefDepositoExterno.ToString();
-                    btn_Editar.Enabled = true;
-                            btn_guardar.Enabled = false;
-                            btn_imp.Enabled = true;
-                    if (dataGridView1.DataSource != null)
-                    {
-                        if (orcr.d.Estado == "Confirmada")
-                        {
-                            btn_Editar.Enabled = true;
-                            btn_guardar.Enabled = false;
-                            btn_imp.Enabled = true;
-                           
-                        }
-                        else
-                        {
-                            MessageBox.Show("No se puede modificar jornada, Estatus diferente a Confirmada");
-                            btn_imp.Enabled = true;
-                        }
-                    }
-                }
-                else
-                {
-                    MessageBox.Show("El IdRuta y IdJornada proporcionados no existen", "", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                    btn_imp.Enabled = false;
-                }
-
+                tmr_Carga.Stop();
+                return;
             }
+
+            string vencida = estado.Vencida();
+            if (vencida == null)
+                return;
+
+            numeroCarga++;
+            DetenerCarga();
+            MessageBox.Show("La consulta tardó demasiado en responder. Intente de nuevo en unos minutos." + Detalle(vencida),
+                TituloMensajes, MessageBoxButtons.OK, MessageBoxIcon.Error);
+            txt_Ruta.Focus();
+        }
+
+        void DetenerCarga()
+        {
+            tmr_Carga.Stop();
+            cargaEnCurso = null;
+            lbl_Cargando.Visible = false;
+            pb_Cargando.Visible = false;
+            HabilitarCaptura(true);
+            // Con UseWaitCursor = false Windows deja el cursor de espera hasta que se mueve el mouse; asignar el
+            // cursor de la pantalla lo cambia en ese momento (igual que en Verificar Documento)
+            UseWaitCursor = false;
+            Cursor = Cursors.Default;
+        }
+
+        void HabilitarCaptura(bool habilitar)
+        {
+            txt_Ruta.Enabled = habilitar;
+            txt_Jornada.Enabled = habilitar;
+            button1.Enabled = habilitar;
+            button3.Enabled = habilitar;
+        }
+
+        // Quita la ruta anterior de la pantalla, sin tocar IdRuta ni IdJornada
+        void LimpiarResultados()
+        {
+            txt_peso.Text = "";
+            txt_fecha.Text = "";
+            txt_estado.Text = "";
+            dgv_Direcciones.DataSource = null;
+            dgv_Direcciones.Columns.Clear();
+            dataGridView1.DataSource = null;
+            dataGridView1.Columns.Clear();
         }
 
         private void txt_Jornada_TextChanged(object sender, EventArgs e)
         {
-
+            QuitarEspaciosOrillas(txt_Jornada);
         }
 
         private void panel1_Paint(object sender, PaintEventArgs e)
@@ -1015,11 +1331,12 @@ namespace ActualizadorDoctosUnigis
 
         }
 
+        // Sucursal (cod_estab) del deposito de Unigis; null si el deposito no tiene una configurada
         public string obtener_estab(string deposito)
         {
             string sql = "select rtrim(Cod_estab) from eyp_servidores where unigis='" + deposito + "'";
             DataTable de = Q.Consultar(sql);
-            return de.Rows[0].ItemArray[0].ToString();
+            return de.Rows.Count == 0 ? null : de.Rows[0].ItemArray[0].ToString();
         }
         public bool EstabUser(string U, string deposito)
         {
@@ -1093,7 +1410,7 @@ namespace ActualizadorDoctosUnigis
             Microsoft.VisualBasic.Interaction.SaveSetting("Unigis-EYP", "Formularios", "HeightF2", this.Height.ToString());
 
           //  MessageBox.Show(Microsoft.VisualBasic.Interaction.GetSetting("Unigis-EYP", "Formularios", "TOPF6").ToString());
-         
+
         }
 
         private void Actualizar_inicial (ObtenerRutaCompleta_Response.Ordenes orc1)

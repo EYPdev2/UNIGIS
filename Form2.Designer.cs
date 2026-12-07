@@ -29,6 +29,7 @@ namespace ActualizadorDoctosUnigis
         /// </summary>
         private void InitializeComponent()
         {
+            this.components = new System.ComponentModel.Container();
             System.ComponentModel.ComponentResourceManager resources = new System.ComponentModel.ComponentResourceManager(typeof(Form2));
             this.lbl_jornada = new System.Windows.Forms.Label();
             this.label1 = new System.Windows.Forms.Label();
@@ -54,6 +55,9 @@ namespace ActualizadorDoctosUnigis
             this.btn_imp = new System.Windows.Forms.Button();
             this.button2 = new System.Windows.Forms.Button();
             this.button1 = new System.Windows.Forms.Button();
+            this.pb_Cargando = new System.Windows.Forms.ProgressBar();
+            this.lbl_Cargando = new System.Windows.Forms.Label();
+            this.tmr_Carga = new System.Windows.Forms.Timer(this.components);
             ((System.ComponentModel.ISupportInitialize)(this.dgv_Direcciones)).BeginInit();
             ((System.ComponentModel.ISupportInitialize)(this.dataGridView1)).BeginInit();
             this.panel1.SuspendLayout();
@@ -225,6 +229,8 @@ namespace ActualizadorDoctosUnigis
             // 
             // panel1
             // 
+            this.panel1.Controls.Add(this.lbl_Cargando);
+            this.panel1.Controls.Add(this.pb_Cargando);
             this.panel1.Controls.Add(this.button4);
             this.panel1.Controls.Add(this.gbx_2);
             this.panel1.Controls.Add(this.gbx_1);
@@ -330,7 +336,32 @@ namespace ActualizadorDoctosUnigis
             this.button1.TabIndex = 4;
             this.button1.UseVisualStyleBackColor = true;
             this.button1.Click += new System.EventHandler(this.button1_Click);
-            // 
+            //
+            // pb_Cargando
+            //
+            this.pb_Cargando.Location = new System.Drawing.Point(370, 83);
+            this.pb_Cargando.MarqueeAnimationSpeed = 30;
+            this.pb_Cargando.Name = "pb_Cargando";
+            this.pb_Cargando.Size = new System.Drawing.Size(100, 16);
+            this.pb_Cargando.Style = System.Windows.Forms.ProgressBarStyle.Marquee;
+            this.pb_Cargando.TabIndex = 28;
+            this.pb_Cargando.Visible = false;
+            //
+            // lbl_Cargando
+            //
+            this.lbl_Cargando.AutoSize = true;
+            this.lbl_Cargando.ForeColor = System.Drawing.SystemColors.ButtonHighlight;
+            this.lbl_Cargando.Location = new System.Drawing.Point(478, 85);
+            this.lbl_Cargando.Name = "lbl_Cargando";
+            this.lbl_Cargando.Size = new System.Drawing.Size(0, 13);
+            this.lbl_Cargando.TabIndex = 29;
+            this.lbl_Cargando.Visible = false;
+            //
+            // tmr_Carga
+            //
+            this.tmr_Carga.Interval = 1000;
+            this.tmr_Carga.Tick += new System.EventHandler(this.tmr_Carga_Tick);
+            //
             // Form2
             // 
             this.AutoScaleDimensions = new System.Drawing.SizeF(6F, 13F);
@@ -384,5 +415,8 @@ namespace ActualizadorDoctosUnigis
         private System.Windows.Forms.GroupBox gbx_2;
         private System.Windows.Forms.GroupBox gbx_1;
         private System.Windows.Forms.Button button4;
+        private System.Windows.Forms.ProgressBar pb_Cargando;
+        private System.Windows.Forms.Label lbl_Cargando;
+        private System.Windows.Forms.Timer tmr_Carga;
     }
 }

@@ -367,8 +367,27 @@ namespace ActualizadorDoctosUnigis.Contoller
 
         public string Decimales(string cantidad, string producto)
         {
-            DataTable decimales = Q.Consultar(" select decimales from productos where cod_prod='" + producto + "'");
-            int NDecimal = Convert.ToInt32(decimales.Rows[0][0].ToString());
+            DataTable decimales = ConsultarDecimales(producto);
+            return Decimales(cantidad, Convert.ToInt32(decimales.Rows[0][0].ToString()));
+        }
+
+        // Decimales que maneja el producto (productos de la central); null si el producto no existe
+        public int? NumeroDecimales(string producto)
+        {
+            DataTable decimales = ConsultarDecimales(producto);
+            if (decimales.Rows.Count == 0)
+                return null;
+            return Convert.ToInt32(decimales.Rows[0][0].ToString());
+        }
+
+        DataTable ConsultarDecimales(string producto)
+        {
+            return Q.Consultar(" select decimales from productos where cod_prod='" + producto + "'");
+        }
+
+        // Formato de la cantidad segun los decimales del producto, sin consultar la base
+        public string Decimales(string cantidad, int NDecimal)
+        {
             if (cantidad.ToString().IndexOf('.') > -1)
             {
                 int idx = cantidad.IndexOf('.');
