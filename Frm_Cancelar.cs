@@ -154,7 +154,8 @@ namespace ActualizadorDoctosUnigis
         // elimina en Unigis. Las rutas llevan ordenes de entrega, asi que sin orden no esta ruteado aunque diga Planificado: el
         // pedido se queda asi cuando eliminan su orden en Order Management (FC-GSQ66578). En otro estado, o si no existe, se
         // cancela solo en el ERP. Si Unigis no responde no se cancela, porque no se puede verificar.
-        // Una orden de entrega ya entregada o no entregada no detiene la cancelacion: su ruta ya paso. Si el documento se reenvio
+        // Una orden de entrega ya entregada o no entregada no detiene la cancelacion: su ruta ya paso. Tampoco una orden que se
+        // quedo en Inicial dentro de una ruta cuya parada (de esa misma orden) ya esta Liberado. Si el documento se reenvio
         // despues, el pedido vuelve a Inicial; si lo vuelven a rutear, Unigis regresa la orden de entrega nueva y se revisa como
         // cualquier otra. Si no (FC-GSQ66307 quedo en Planificado sin ruta ni orden nueva), se cancela solo en el ERP mientras no
         // este en una ruta que no haya terminado, y no se elimina en Unigis para no perder su entrega anterior (al reenviarlo se
@@ -176,6 +177,17 @@ namespace ActualizadorDoctosUnigis
                     {
                         entregaTerminada = (entrega.IdRuta > 0 ? "ruta " + entrega.IdRuta + " de la jornada " + entrega.IdJornada : "jornada " + entrega.IdJornada) + ", " + entrega.Estado;
                         entrega = null;
+                    }
+                    else if (entrega != null && entrega.IdRuta > 0 && string.Equals(entrega.Estado, "Inicial", StringComparison.OrdinalIgnoreCase))
+                    {
+                        // Orden agregada a una ruta ya confirmada y documentada en la web: se queda en Inicial aunque su viaje
+                        // ya se libero (EdMaC-GEN16389). Si la parada de esa misma orden esta Liberado, su ruta ya paso
+                        Libreria.ParadaUnigis parada = Libreria.ConsultarParadaUnigis(entrega.RefDocumento);
+                        if (parada != null && parada.IdOrden == entrega.IdOrden && string.Equals(parada.Estado, "Liberado", StringComparison.OrdinalIgnoreCase))
+                        {
+                            entregaTerminada = "ruta " + entrega.IdRuta + " de la jornada " + entrega.IdJornada + ", orden en Inicial con la parada liberada en el viaje " + parada.IdViaje;
+                            entrega = null;
+                        }
                     }
                     bool pendiente = (pedido != null && EstadosPendientesUnigis.Contains(pedido.Estado))
                                      || (entrega != null && EstadosPendientesUnigis.Contains(entrega.Estado));
